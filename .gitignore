@@ -1,0 +1,5 @@
+.DS_Store
+
+# Byggs om av respektive demo
+build/
+hapax*/src/blob.h

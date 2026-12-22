@@ -1,0 +1,571 @@
+#include <metal_stdlib>
+using namespace metal;
+
+#define TAU 6.283185307179586f
+
+struct U {
+    float2 res;
+    float  time, sceneTime, beat, bass, flash, seed;
+    float  par[8];
+    float  pal[12];
+    float  energy;
+    float3 _pad;
+};
+
+struct VOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex VOut sn_vertex(uint vid [[vertex_id]]) {
+    // oversized fullscreen triangle: covers the whole screen
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    VOut o;
+    o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+// ---- math kit -------------------------------------------------------------
+float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+float hash12(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float2 hash22(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float vnoise(float2 p) {
+    float2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + float2(1, 0));
+    float c = hash12(i + float2(0, 1));
+    float d = hash12(i + float2(1, 1));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(float2 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 5; i++) {
+        v += a * vnoise(p);
+        p = p * 2.13 + float2(17.7, 9.2);
+        a *= 0.5;
+    }
+    return v;
+}
+
+float2 rot2(float2 v, float a) {
+    float s = sin(a), c = cos(a);
+    return float2(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+float pmod(float a, float b) { return a - b * floor(a / b); }
+
+// Smooth 4-color palette from u.pal, t in [0,1) cycles through all four.
+float3 pal4(float t, constant U& u) {
+    float3 c0 = float3(u.pal[0], u.pal[1], u.pal[2]);
+    float3 c1 = float3(u.pal[3], u.pal[4], u.pal[5]);
+    float3 c2 = float3(u.pal[6], u.pal[7], u.pal[8]);
+    float3 c3 = float3(u.pal[9], u.pal[10], u.pal[11]);
+    t = fract(t) * 4.0;
+    float3 c = mix(c0, c1, saturate(t));
+    c = mix(c, c2, saturate(t - 1.0));
+    c = mix(c, c3, saturate(t - 2.0));
+    c = mix(c, c0, saturate(t - 3.0));
+    return c;
+}
+
+// Iñigo Quílez cosine palette, seeded per scene.
+float3 palcos(float t, float3 d) {
+    return 0.5 + 0.5 * cos(TAU * (t + d));
+}
+
+float3 cosP(float t, constant U& u) {
+    return palcos(t, float3(u.par[0], u.par[1], u.par[2]) * 0.7 +
+                        float3(0.0, 0.33, 0.67));
+}
+
+// Centered, aspect-corrected coordinates from the fullscreen triangle.
+float2 screenUV(VOut in, constant U& u) {
+    float2 p = in.uv * 2.0 - 1.0;
+    p.x *= u.res.x / u.res.y;
+    return p;
+}
+
+// Beat pulse: 1 on the beat, exponential decay after.
+float beatPulse(float beat, float sharpness) {
+    float f = fract(beat);
+    return exp(-f * sharpness);
+}
+fragment float4 SN_Starfield(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time;
+    float speed = 0.6 + u.par[0] * 1.8 + u.bass * 1.5;
+    float3 col = float3(0.0);
+
+    // nebula backdrop
+    float neb = fbm(p * (1.2 + u.par[1]) + float2(t * 0.05, -t * 0.03));
+    neb = pow(neb, 1.8);
+    col += pal4(neb * 0.8 + u.seed, u) * neb * (0.45 + u.energy * 0.4);
+
+    // three star layers at different depths
+    for (int L = 0; L < 3; L++) {
+        float fl = float(L);
+        float scale = 5.0 + fl * 8.0 + u.par[2] * 4.0;
+        float drift = t * speed * (0.35 + fl * 0.3);
+        float2 g = p * scale + fl * 31.7 + drift * 0.02;
+        float2 id = floor(g), f = fract(g) - 0.5;
+        for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            float2 o = float2(x, y);
+            float2 h = hash22(id + o);
+            if (h.x < 0.35 + u.par[3] * 0.2) continue;
+            float2 pos = (h - 0.5) * 0.8;
+            float2 off = f - o - pos;
+            float d0 = length(off);
+            float tw = 0.6 + 0.4 * sin(t * (2.0 + h.y * 6.0) + h.x * TAU);
+            // radial streaks: compress the perpendicular component with speed
+            float2 dirv = normalize(p + float2(1e-4, 0.0));
+            float along = dot(off, dirv);
+            float perp = dot(off, float2(-dirv.y, dirv.x));
+            float k = 1.0 / (1.0 + speed * 2.2);
+            float d1 = length(float2(along, perp * k));
+            float core = smoothstep(0.10, 0.0, d0) * tw;
+            float streak = smoothstep(0.10, 0.0, d1) * 0.7 * tw;
+            float3 sc = pal4(h.y + u.seed + fl * 0.13, u);
+            col += sc * (core * 2.2 + streak * 1.2);
+        }
+    }
+
+    // radial warp glow in the center, pulses on the kick
+    float r = length(p);
+    col += pal4(t * 0.05 + u.seed, u) * exp(-r * 2.2) * (0.15 + u.bass * 0.6);
+    // scene intro: warp-in from black
+    col *= smoothstep(0.0, 1.2, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Tunnel(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time;
+    float r = length(p) + 1e-4;
+    float a = atan2(p.y, p.x);
+    float twist = u.par[0] * 3.0 + sin(t * 0.3) * 1.5;
+    float depth = 1.0 / r;                       // distance into the tunnel
+    float z = depth * (1.5 + u.par[1]) - t * (2.0 + u.par[2] * 3.0 + u.bass * 2.0);
+    float ang = a + twist * depth * 0.4 + t * 0.2;
+
+    // ring structure + wall texture
+    float rings = sin(z * TAU * 0.5);
+    float wall = fbm(float2(ang * 2.0, z * 0.8));
+    float stripes = smoothstep(0.4, 0.9, sin(ang * (8.0 + floor(u.par[3] * 8.0)) + z));
+
+    float3 col = float3(0.0);
+    float3 base = pal4(z * 0.05 + wall * 0.3 + u.seed, u);
+    col += base * (0.15 + 0.5 * smoothstep(-0.2, 0.6, rings)) * (0.4 + wall * 0.8);
+    col += pal4(z * 0.05 + 0.5 + u.seed, u) * stripes * 0.8;
+
+    // glowing ring seams rushing past
+    float seam = exp(-abs(fract(z * 0.5) - 0.5) * 14.0);
+    col += pal4(u.seed + t * 0.1, u) * seam * (0.8 + u.bass * 2.0);
+
+    // light at the end + vignette into darkness near the eye
+    col += pal4(u.seed * 3.0, u) * exp(-r * 3.0) * (0.3 + u.bass * 0.8);
+    col *= smoothstep(0.02, 0.25, r);            // hide singularity
+    col = col / (1.0 + col * 0.35);              // tonemap the whites
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Plasma(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u) * (1.5 + u.par[0]);
+    float t = u.time * (0.4 + u.par[1] * 0.5);
+
+    // two-level domain warp — liquid, modern look
+    float2 q = float2(fbm(p + t), fbm(p + float2(5.2, 1.3) - t * 0.7));
+    float2 w = float2(fbm(p + 4.0 * q + float2(1.7, 9.2) + t * 0.3),
+                      fbm(p + 4.0 * q + float2(8.3, 2.8) - t * 0.2));
+    float v = fbm(p + 3.0 * w);
+
+    // classic sin interference on top for that 80s signature
+    v += 0.5 * sin(p.x * 3.0 + t * 2.0) * sin(p.y * 2.5 - t * 1.4);
+    v += 0.25 * sin(length(p) * 5.0 - t * 3.0);
+    v = v * 0.5 + 0.5;
+
+    float3 col = cosP(v * 1.4 + u.sceneTime * 0.05 + u.bass * 0.2, u);
+    col *= 0.55 + 0.45 * sin(v * TAU * 2.0 + t);   // banded energy
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Synthwave(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time;
+    float horizon = -0.15 + u.par[0] * 0.2;
+    float3 col = float3(0.0);
+
+    // sky gradient + stars
+    float sky = smoothstep(horizon, 1.0, p.y);
+    col = mix(float3(0.02, 0.0, 0.05), float3(0.10, 0.0, 0.18), sky);
+    float2 sg = p * 40.0;
+    float sh = hash12(floor(sg));
+    if (sh > 0.985 && p.y > horizon)
+        col += float3(0.8) * (0.5 + 0.5 * sin(t * 3.0 + sh * 90.0)) * sky;
+
+    // striped sun, pulses with the music
+    float2 sunC = float2(0.0, horizon + 0.28);
+    float sunR = length((p - sunC) * float2(1.0, 1.15));
+    float sun = smoothstep(0.34 + u.bass * 0.03, 0.33, sunR);
+    float bands = step(0.5, fract((p.y - sunC.y + 0.5) * (14.0 + u.par[1] * 10.0) - t * 0.4));
+    sun *= mix(1.0, bands, smoothstep(0.1, -0.2, p.y - sunC.y + 0.1));
+    col = mix(col, cosP(sunR * 2.0 + u.seed, u) * 1.2, sun);
+    col += cosP(u.seed, u) * exp(-sunR * 3.0) * 0.5;   // glow
+
+    // mountains silhouette between sky and grid
+    float m = fbm(float2(p.x * (2.0 + u.par[2] * 3.0) + u.seed * 40.0, u.seed * 7.0));
+    float mline = horizon + 0.02 + m * 0.22;
+    if (p.y < mline && p.y > horizon - 0.02)
+        col = mix(col, float3(0.01, 0.0, 0.03), smoothstep(mline, mline - 0.02, p.y));
+
+    // perspective grid scrolling toward the viewer
+    if (p.y < horizon) {
+        float persp = horizon - p.y;
+        float z = 0.28 / (persp + 0.02);
+        float x = p.x * z * 1.6;
+        float zz = z + t * (1.2 + u.par[3] * 1.5 + u.bass);
+        float lx = smoothstep(0.94, 1.0, max(cos(x * 3.14159), 0.0));
+        float lz = smoothstep(0.92, 1.0, max(cos(zz * 3.14159 * 0.5), 0.0));
+        float grid = max(lx, lz);
+        float fade = smoothstep(0.0, 0.5, persp);
+        col += cosP(zz * 0.03 + u.seed, u) * grid * (1.2 - fade * 0.7);
+        col += cosP(u.seed + 0.5, u) * exp(-persp * 8.0) * 0.4;  // horizon glow
+    }
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Metaballs(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time * (0.5 + u.par[0] * 0.7);
+    int n = 5 + int(u.par[1] * 5.0);
+
+    float field = 0.0;
+    float2 grad = float2(0.0);
+    float3 tint = float3(0.0);
+    for (int i = 0; i < 10; i++) {
+        if (i >= n) break;
+        float fi = float(i);
+        float sp = t * (0.4 + hash11(fi + u.seed * 91.0) * 0.8) + fi * 2.4;
+        float rad = 0.35 + hash11(fi * 7.7 + u.seed) * 0.5;
+        float2 c = float2(cos(sp * 1.3 + fi), sin(sp * 1.7 + fi * 2.0)) *
+                   (0.5 + 0.5 * sin(sp * 0.7 + fi)) * (0.7 + u.bass * 0.3);
+        float2 d = p - c;
+        float dist2 = dot(d, d) + 1e-4;
+        float w = 0.15 * rad * rad / dist2;
+        field += w;
+        grad += -2.0 * w * d / dist2;
+        tint += pal4(fi * 0.37 + u.seed, u) * w;
+    }
+    tint /= max(field, 1e-3);
+
+    float glow = smoothstep(0.10, 0.55, field);
+    float rim  = smoothstep(0.45, 0.8, field) * smoothstep(1.3, 0.8, field);
+    float core = smoothstep(0.9, 1.8, field);
+
+    float3 col = tint * glow * 1.1;
+    col += pal4(u.seed + 0.5, u) * rim * 1.8;          // neon edge
+    col = mix(col, tint * 1.6 + float3(0.10), core);   // hot interior
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Fractal(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.sceneTime;
+    float zoom = exp(-pmod(t * (0.25 + u.par[0] * 0.3), 6.0)) * 2.2 + 0.08;
+    float2 c = p * zoom + float2(u.par[1], u.par[2]) * 0.3;
+
+    // slow orbit of the julia constant keeps it alive forever
+    float ca = u.time * (0.1 + u.par[3] * 0.15) + u.seed * TAU;
+    float2 j = 0.78 * float2(cos(ca), sin(ca)) * (0.8 + 0.2 * sin(u.time * 0.23));
+
+    float it = 0.0;
+    const int MAXIT = 96;
+    for (int i = 0; i < MAXIT; i++) {
+        c = float2(c.x * c.x - c.y * c.y, 2.0 * c.x * c.y) + j;
+        if (dot(c, c) > 16.0) break;
+        it += 1.0;
+    }
+    float v = it / float(MAXIT);
+    float smoothV = v;
+    if (it < float(MAXIT)) {
+        float log2z = log2(max(dot(c, c), 1.0001)) * 0.5;
+        smoothV = (it + 1.0 - log2z) / float(MAXIT);
+    }
+
+    float3 col = cosP(smoothV * 3.0 + u.time * 0.07 + u.seed, u);
+    col *= smoothstep(0.0, 0.15, smoothV);                 // darken the set
+    col *= 0.7 + 0.6 * beatPulse(u.beat, 4.0) * step(0.02, smoothV);
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Kaleidoscope(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time * (0.3 + u.par[0] * 0.4);
+    int folds = 3 + int(u.par[1] * 9.0);
+
+    float r = length(p);
+    float a = atan2(p.y, p.x) + t * 0.3 + r * u.par[2] * 2.0;
+    // mirror fold
+    float seg = TAU / float(folds);
+    a = abs(pmod(a, seg) - seg * 0.5);
+    float2 q = float2(cos(a), sin(a)) * r;
+
+    float v = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float fi = float(i);
+        v += 0.5 / (1.0 + 30.0 * length(q * (2.0 + fi) -
+             float2(sin(t * (0.7 + fi * 0.3) + fi), cos(t * (0.5 + fi * 0.2))) * 0.5));
+    }
+    // folded-space texture gives the mirrored floral structure
+    v += 0.6 * fbm(q * 3.5 + t * 0.6);
+    v += 0.25 * sin(r * 12.0 - u.time * 2.0);
+    v += 0.3 * abs(sin(a * float(folds) * 2.0 + t));
+
+    float3 col = cosP(v * 0.8 + u.seed + u.bass * 0.3, u);
+    col *= smoothstep(1.6, 0.2, r) * (0.8 + u.bass);
+    col += cosP(u.seed, u) * exp(-r * 4.0) * beatPulse(u.beat, 6.0) * 0.6;
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Terrain(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time;
+    float horizon = 0.05;
+    float3 col = float3(0.0);
+
+    // sky
+    col = mix(float3(0.0, 0.0, 0.02), float3(0.05, 0.0, 0.12),
+              smoothstep(horizon - 0.2, 1.0, p.y));
+    col += cosP(u.seed + 0.3, u) * exp(-abs(p.y - horizon) * 6.0) * 0.35;
+
+    if (p.y < horizon) {
+        float persp = horizon - p.y + 1e-3;
+        float z = 0.5 / persp;                       // distance
+        float x = p.x * z;
+        float zz = z * 0.6 + t * (1.5 + u.par[0] * 2.0);
+        // height field: ridged fbm + sine swell
+        float h = fbm(float2(x * 0.35, zz * 0.35)) * 2.0
+                + 0.5 * sin(x * 0.8 + zz * 0.3 + t);
+        h *= smoothstep(0.0, 2.0, z) * (0.8 + u.bass * 0.5);
+        float y = h - 0.6;
+
+        // fake relief: warp the grid by the height under it
+        float2 cell = float2(x, zz + h * 0.45) * (0.8 + u.par[1]);
+        float2 grid = abs(fract(cell) - 0.5);
+        float line = smoothstep(0.46, 0.5, max(grid.x, grid.y));
+        // height contour glow + shaded slopes
+        float contour = smoothstep(0.9, 1.0, sin(y * 6.0 - t * 2.0) * 0.5 + 0.5);
+        float shade = saturate(0.5 + y * 0.5);
+
+        float fade = smoothstep(14.0, 1.0, z);
+        col += cosP(zz * 0.02 + u.seed, u) * (line * (0.7 + shade * 0.8) + contour * 0.6) * fade;
+        // ridge fill: dark body with a glowing crest line
+        float crest = smoothstep(0.06, 0.0, abs(y + 0.1));
+        col = mix(col, cosP(u.seed, u) * 0.10, smoothstep(y + 0.05, y - 0.05, 0.0) * fade * 0.7);
+        col += cosP(u.seed + 0.4, u) * crest * fade * 0.8;
+    }
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_BurningShip(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time;
+    float zoom = exp(-pmod(u.sceneTime * (0.2 + u.par[0] * 0.25), 5.0)) * 1.8 + 0.05;
+    float2 c = p * zoom + float2(-0.3 + u.par[1] * 0.1, u.par[2] * 0.15)
+             + float2(1.6, 0.4) * (1.0 - 1.0 / zoom);
+
+    float2 v = c;
+    float it = 0.0;
+    const int MAXIT = 64;
+    float acc = 0.0;
+    for (int i = 0; i < MAXIT; i++) {
+        v = abs(v);                       // the "burning" twist
+        v = float2(v.x * v.x - v.y * v.y, 2.0 * v.x * v.y) + c;
+        float d = dot(v, v);
+        if (d > 64.0) break;
+        acc = d;
+        it += 1.0;
+    }
+    float fv = it / float(MAXIT);
+    float fire = pow(saturate(acc * 0.05), 0.35);
+
+    float3 col = cosP(fire * 2.0 + t * 0.05 + u.seed, u);
+    col *= 0.3 + fire * 1.4;
+    col *= 0.75 + 0.5 * beatPulse(u.beat, 5.0) * fire;
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Blob(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time;
+
+    float3 ro = float3(0.0, 0.0, -3.2);
+    float3 rd = normalize(float3(p, 1.6));
+
+    // SDF: sphere displaced by animated value noise
+    float bounce = 1.0 + u.bass * 0.25;
+    float d = 1e9;
+    float tt = 0.0;
+    for (int i = 0; i < 64; i++) {
+        float3 pos = ro + rd * tt;
+        float rad = (0.9 + 0.25 * u.par[0]) * bounce;
+        float n = vnoise(pos.xy * (2.0 + u.par[1] * 2.0) + t * (0.5 + u.par[2]))
+                + 0.5 * vnoise(pos.yz * 4.0 - t * 0.7);
+        float dist = length(pos) - rad - (n - 0.5) * (0.3 + u.par[3] * 0.3);
+        d = dist;
+        if (dist < 0.002 || tt > 8.0) break;
+        tt += dist * 0.7;
+    }
+
+    float3 col = float3(0.02, 0.0, 0.05) * (1.0 - length(p) * 0.3);
+    if (d < 0.002 && tt < 8.0) {
+        // normal via central differences on the same field
+        float3 pos = ro + rd * tt;
+        float2 e = float2(0.004, 0.0);
+        float nx, ny;
+        // cheap numeric normal
+        float f0;
+        #define BLOBF(q) { float rr=(0.9+0.25*u.par[0])*bounce; \
+            float nn=vnoise((q).xy*(2.0+u.par[1]*2.0)+t*(0.5+u.par[2])) \
+                    +0.5*vnoise((q).yz*4.0-t*0.7); \
+            f0=length(q)-rr-(nn-0.5)*(0.3+u.par[3]*0.3); }
+        float3 nrm;
+        BLOBF(pos + float3(e.x, 0, 0)) float fx = f0;
+        BLOBF(pos - float3(e.x, 0, 0)) fx -= f0;
+        BLOBF(pos + float3(0, e.x, 0)) float fy = f0;
+        BLOBF(pos - float3(0, e.x, 0)) fy -= f0;
+        BLOBF(pos + float3(0, 0, e.x)) float fz = f0;
+        BLOBF(pos - float3(0, 0, e.x)) fz -= f0;
+        nrm = normalize(float3(fx, fy, fz));
+
+        float3 lig = normalize(float3(sin(t * 0.7), 0.8, -0.6));
+        float diff = saturate(dot(nrm, lig));
+        float fres = pow(1.0 - saturate(dot(-rd, nrm)), 3.0);
+        float3 base = cosP(nrm.y * 0.5 + t * 0.1 + u.seed, u);
+        col = base * (0.15 + diff * 0.8);
+        col += cosP(u.seed + 0.5, u) * fres * (1.2 + u.bass * 1.5);  // chrome rim
+        col += float3(1.0) * pow(saturate(dot(reflect(rd, nrm), lig)), 32.0);
+    } else {
+        // halo behind the blob
+        col += cosP(u.seed, u) * exp(-length(p) * 1.8) * (0.2 + u.bass * 0.6);
+    }
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Aurora(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time * (0.3 + u.par[0] * 0.3);
+    float3 col = float3(0.0);
+
+    // stars
+    float2 sg = p * 30.0;
+    float sh = hash12(floor(sg));
+    if (sh > 0.98)
+        col += float3(0.7) * (0.4 + 0.6 * sin(t * 4.0 + sh * 70.0)) *
+               smoothstep(0.12, 0.0, length(fract(sg) - 0.5));
+
+    // 3 layered curtains, each a ridged-noise band
+    for (int L = 0; L < 3; L++) {
+        float fl = float(L);
+        float x = p.x * (1.5 + fl * 0.7) + u.seed * 20.0 + fl * 7.0;
+        float drift = t * (0.6 + fl * 0.25) + u.par[1] * fl;
+        // shear by p.y so the ribbons tilt across the sky
+        float ridge = 1.0 - abs(2.0 * fbm(float2(x * 1.4 + drift + p.y * 0.9,
+                                                 fl * 3.0 + t * 0.2)) - 1.0);
+        ridge = pow(ridge, 2.0);
+        float bandY = -0.15 + fl * 0.18 + ridge * 0.4
+                  + 0.15 * sin(x * 1.3 + t + fl);
+        float curtain = exp(-abs(p.y - bandY) * 6.0) * ridge;
+        // soft rays inside the curtain
+        curtain *= 0.75 + 0.25 * sin(x * 3.0 + sin(x * 1.7 + t * 2.0) * 2.0);
+        float3 cc = mix(cosP(u.seed + fl * 0.18, u),
+                        cosP(u.seed + 0.45 + fl * 0.1, u),
+                        saturate((p.y - bandY) * 3.0 + 0.5));
+        col += cc * curtain * (0.8 + u.bass * 1.2 + u.energy * 0.4);
+    }
+
+    // ground haze
+    col += cosP(u.seed + 0.6, u) * exp(-abs(p.y + 0.9) * 3.0) * 0.15;
+    col *= smoothstep(0.0, 1.5, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Vortex(VOut in [[stage_in]], constant U& u [[buffer(0)]]) {
+    float2 p = screenUV(in, u);
+    float t = u.time;
+    float r = length(p) + 1e-4;
+    float a = atan2(p.y, p.x);
+
+    int arms = 2 + int(u.par[0] * 6.0);
+    float suck = t * (0.8 + u.par[1]) + u.bass * 0.6;
+    float sw = a * float(arms)
+             + log(r + 0.05) * (2.5 + u.par[2] * 4.0)
+             - suck * 1.5;
+
+    float v = 0.0;
+    v += 0.5 + 0.5 * sin(sw);
+    v += 0.2 * sin(sw * 2.0 + t * 2.0);
+    v += 0.25 * fbm(float2(sw * 0.5, r * 4.0 - suck) * 2.0);
+
+    float3 col = cosP(v * 0.6 + u.seed + r * 0.5 - t * 0.1, u);
+    col *= smoothstep(0.05, 0.5, r);                 // dark eye
+    col *= smoothstep(2.2, 0.4, r);                  // fade at edges
+    col += cosP(u.seed + 0.5, u) * exp(-r * 5.0) * beatPulse(u.beat, 5.0);
+    // sparks racing along the arms
+    float spark = pow(saturate(sin(sw + r * 30.0 - t * 8.0)), 30.0);
+    col += float3(1.0) * spark * 0.6 * smoothstep(0.1, 0.6, r);
+    col *= smoothstep(0.0, 1.0, u.sceneTime);
+    return float4(col, 1.0);
+}
+fragment float4 SN_Post(VOut in [[stage_in]],
+                        constant U& u [[buffer(0)]],
+                        texture2d<float> tex [[texture(0)]],
+                        sampler smp [[sampler(0)]]) {
+    float2 cc = in.uv * 2.0 - 1.0;
+    float r2 = dot(cc, cc);
+    // subtle barrel distortion
+    cc *= 1.0 + 0.055 * r2;
+    float2 uv = cc * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;   // render targets store row 0 at the top
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+        return float4(0, 0, 0, 1);
+
+    // chromatic aberration: widens with bass and flash
+    float ca = 0.0012 + u.bass * 0.0022 + u.flash * 0.012;
+    float3 col;
+    col.r = tex.sample(smp, uv + float2(ca, ca * 0.3)).r;
+    col.g = tex.sample(smp, uv).g;
+    col.b = tex.sample(smp, uv - float2(ca, ca * 0.3)).b;
+
+    // scanlines + subtle aperture grille
+    col *= 0.93 + 0.07 * sin(uv.y * u.res.y * 3.14159);
+    col *= 0.97 + 0.03 * sin(uv.x * u.res.x * 3.14159 * 0.5);
+
+    // vignette
+    col *= 1.0 - 0.32 * r2;
+
+    // film grain
+    col += (hash12(uv * u.res + fract(u.time) * 61.7) - 0.5) * 0.035;
+
+    // scene-change flash
+    col += u.flash * float3(1.0, 0.92, 1.0) * 0.85;
+
+    return float4(col, 1.0);
+}
